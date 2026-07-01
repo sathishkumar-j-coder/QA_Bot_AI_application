@@ -7,10 +7,18 @@ const require = createRequire(import.meta.url);
 const pdf = require('pdf-parse');
 import mammoth from 'mammoth';
 import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { spawn, exec } from 'child_process';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+// Serve Extent Reports static files
+app.use('/reports', express.static(path.join(__dirname, '../reports')));
 
 const upload = multer({ dest: 'uploads/' });
 
@@ -296,6 +304,210 @@ app.post('/api/generate', async (req, res) => {
         console.error("Generation Error:", error);
         res.status(500).json({ error: error.message });
     }
+});
+
+// ==========================================
+// AUTOMATION EXECUTION MANAGEMENT ENDPOINTS
+// ==========================================
+
+let isRunning = false;
+let executionLogs = "";
+let startTime = null;
+let endTime = null;
+let exitCode = null;
+let activeCommand = "";
+let currentProcess = null;
+let logClients = [];
+
+const broadcastLog = (text) => {
+    executionLogs += text;
+    logClients.forEach(client => {
+        client.write(`data: ${JSON.stringify({ type: 'log', data: text })}\n\n`);
+    });
+};
+
+const broadcastState = () => {
+    logClients.forEach(client => {
+        client.write(`data: ${JSON.stringify({
+            type: 'state',
+            data: { isRunning, startTime, endTime, exitCode, activeCommand }
+        })}\n\n`);
+    });
+};
+
+// 1. GET /api/testcases
+app.get('/api/testcases', (req, res) => {
+    try {
+        const featuresPath = path.join(__dirname, '../src/test/resources/features');
+        if (!fs.existsSync(featuresPath)) {
+            return res.json([]);
+        }
+
+        const testCases = [];
+        const files = fs.readdirSync(featuresPath).filter(f => f.endsWith('.feature'));
+
+        for (const file of files) {
+            const filePath = path.join(featuresPath, file);
+            const content = fs.readFileSync(filePath, 'utf8');
+            const lines = content.split(/\r?\n/);
+            
+            let featureTags = [];
+            let currentTags = [];
+            
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                
+                if (line.startsWith('@')) {
+                    const tags = line.split(/\s+/).map(t => t.replace('@', ''));
+                    // Check if this is before Feature declaration
+                    const isBeforeFeature = !lines.slice(0, i).some(l => l.trim().startsWith('Feature:'));
+                    if (isBeforeFeature) {
+                        featureTags = [...new Set([...featureTags, ...tags])];
+                    } else {
+                        currentTags = [...new Set([...currentTags, ...tags])];
+                    }
+                } else if (line.startsWith('Scenario:') || line.startsWith('Scenario Outline:')) {
+                    const name = line.replace(/Scenario:|Scenario Outline:/, '').trim();
+                    const allTags = [...new Set([...featureTags, ...currentTags])];
+                    testCases.push({
+                        id: name,
+                        name: name,
+                        feature: file,
+                        tags: allTags
+                    });
+                    currentTags = [];
+                }
+            }
+        }
+        res.json(testCases);
+    } catch (error) {
+        console.error("Failed to parse test cases:", error);
+        res.status(500).json({ error: "Failed to parse test cases." });
+    }
+});
+
+// 2. GET /api/status
+app.get('/api/status', (req, res) => {
+    res.json({ isRunning, startTime, endTime, exitCode, activeCommand });
+});
+
+// 3. GET /api/run/logs/stream
+app.get('/api/run/logs/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    logClients.push(res);
+
+    // Send initial status and log buffer
+    res.write(`data: ${JSON.stringify({
+        type: 'init',
+        data: {
+            state: { isRunning, startTime, endTime, exitCode, activeCommand },
+            logs: executionLogs
+        }
+    })}\n\n`);
+
+    req.on('close', () => {
+        logClients = logClients.filter(client => client !== res);
+    });
+});
+
+// 4. POST /api/run
+app.post('/api/run', (req, res) => {
+    if (isRunning) {
+        return res.status(400).json({ error: "An automation run is already in progress." });
+    }
+
+    const { testIds, tags, features } = req.body;
+    const args = ['test'];
+
+    if (testIds && testIds.length > 0) {
+        // Run specific test cases by scenario name regex
+        args.push(`-Dcucumber.filter.name=${testIds.join('|')}`);
+    } else if (tags && tags.length > 0) {
+        // Run by cucumber tag expression (e.g. "@smoke or @sanity")
+        const tagExpr = tags.map(t => `@${t}`).join(' or ');
+        args.push(`-Dcucumber.filter.tags=${tagExpr}`);
+    } else if (features && features.length > 0) {
+        // Run specific feature files
+        const featurePaths = features.map(f => `src/test/resources/features/${f}`).join(',');
+        args.push(`-Dcucumber.features=${featurePaths}`);
+    }
+
+    const commandStr = `mvn ${args.join(' ')}`;
+    activeCommand = commandStr;
+    isRunning = true;
+    executionLogs = `[SYSTEM] Initiating automation execution...\n[SYSTEM] Working Directory: ${path.join(__dirname, '..')}\n[SYSTEM] Command: ${commandStr}\n\n`;
+    startTime = new Date();
+    endTime = null;
+    exitCode = null;
+
+    broadcastState();
+    broadcastLog(""); // trigger clients
+
+    const workspaceRoot = path.join(__dirname, '..');
+    
+    // Spawn Maven child process
+    currentProcess = spawn('mvn', args, { cwd: workspaceRoot, shell: true });
+
+    currentProcess.stdout.on('data', (data) => {
+        broadcastLog(data.toString());
+    });
+
+    currentProcess.stderr.on('data', (data) => {
+        broadcastLog(data.toString());
+    });
+
+    currentProcess.on('error', (err) => {
+        broadcastLog(`\n[SYSTEM ERROR] Failed to spawn mvn process: ${err.message}\n`);
+    });
+
+    currentProcess.on('close', (code) => {
+        isRunning = false;
+        endTime = new Date();
+        exitCode = code;
+        currentProcess = null;
+        broadcastLog(`\n[SYSTEM] Execution finished. Exit Code: ${code}\n`);
+        broadcastState();
+    });
+
+    res.json({ success: true, message: "Automation execution started." });
+});
+
+// 5. POST /api/abort
+app.post('/api/abort', (req, res) => {
+    if (!isRunning || !currentProcess) {
+        return res.status(400).json({ error: "No execution running." });
+    }
+
+    broadcastLog("\n[SYSTEM] Aborting test execution...\n");
+
+    if (process.platform === 'win32') {
+        exec(`taskkill /pid ${currentProcess.pid} /T /F`, (err) => {
+            if (err) {
+                console.error("Taskkill Error:", err);
+                broadcastLog(`[SYSTEM ERROR] Abort failed: ${err.message}\n`);
+                return res.status(500).json({ error: "Failed to abort process." });
+            }
+            res.json({ success: true, message: "Execution aborted successfully." });
+        });
+    } else {
+        currentProcess.kill('SIGKILL');
+        res.json({ success: true, message: "Execution aborted successfully." });
+    }
+});
+
+// 6. GET /api/report/status
+app.get('/api/report/status', (req, res) => {
+    const reportPath = path.join(__dirname, '../reports/ExtentReport.html');
+    const exists = fs.existsSync(reportPath);
+    res.json({
+        exists,
+        url: exists ? 'http://localhost:5000/reports/ExtentReport.html' : null,
+        timestamp: exists ? fs.statSync(reportPath).mtime : null
+    });
 });
 
 const PORT = 5000;

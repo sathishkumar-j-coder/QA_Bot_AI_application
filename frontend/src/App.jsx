@@ -1,14 +1,23 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import './App.css';
 
 function App() {
+  const [activeTab, setActiveTab] = useState('copilot'); // 'copilot' or 'dashboard'
   const [theme, setTheme] = useState('dark');
   const [selectedTypes, setSelectedTypes] = useState(['Positive', 'Functional']);
   const [jiraId, setJiraId] = useState('');
   const [jiraData, setJiraData] = useState({ title: '', description: '', acceptanceCriteria: '' });
   const [editableContent, setEditableContent] = useState('');
   const [testCases, setTestCases] = useState('');
-  
+
+  // Automation Dashboard State
+  const [dashboardTests, setDashboardTests] = useState([]);
+  const [runningState, setRunningState] = useState({ isRunning: false, startTime: null, endTime: null, exitCode: null, activeCommand: "" });
+  const [logs, setLogs] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [reportStatus, setReportStatus] = useState({ exists: false, url: null, timestamp: null });
+  const consoleEndRef = useRef(null);
+
   const [defectData, setDefectData] = useState({
     summary: '',
     description: '',
@@ -29,9 +38,9 @@ function App() {
     const prompt = `Act as QA Engineer. Create a bug report from the following context: "${editableContent || 'No context provided'}". 
     Return ONLY a JSON object with: summary, steps, expectedResult, actualResult. Keep it short.`;
 
-    const apiKey = config.provider === 'openai' ? config.openaiKey : 
-                   config.provider === 'gemini' ? config.geminiKey : 
-                   config.provider === 'groq' ? config.groqKey : '';
+    const apiKey = config.provider === 'openai' ? config.openaiKey :
+      config.provider === 'gemini' ? config.geminiKey :
+        config.provider === 'groq' ? config.groqKey : '';
 
     try {
       const res = await fetch('http://localhost:5000/api/generate', {
@@ -46,7 +55,7 @@ function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      
+
       // Parse the JSON from AI response (sanitize if it has markdown)
       const cleaned = data.reply.replace(/```json|```/g, '').trim();
       const parsed = JSON.parse(cleaned);
@@ -61,7 +70,7 @@ function App() {
 
   const handleCreateDefect = async () => {
     if (!defectData.summary) return setError("Summary is required");
-    
+
     if (!config.jiraDomain || !config.jiraEmail || !config.jiraToken || !config.jiraProject) {
       setError("Jira configuration is missing. Please fill in all fields in Settings.");
       setShowSettings(true);
@@ -120,7 +129,7 @@ function App() {
   };
 
   const toggleType = (type) => {
-    setSelectedTypes(prev => 
+    setSelectedTypes(prev =>
       prev.includes(type) ? prev.filter(t => t !== type) : [...prev, type]
     );
   };
@@ -142,7 +151,7 @@ function App() {
   const handleDownload = () => {
     if (!testCases) return;
     const element = document.createElement("a");
-    const file = new Blob([testCases], {type: 'text/plain'});
+    const file = new Blob([testCases], { type: 'text/plain' });
     element.href = URL.createObjectURL(file);
     element.download = `TestCases_${jiraId || 'Generated'}.txt`;
     document.body.appendChild(element);
@@ -167,6 +176,127 @@ function App() {
     const savedTheme = localStorage.getItem('qaBotTheme');
     if (savedTheme) setTheme(savedTheme);
   }, []);
+
+  // Fetch test cases from backend
+  const fetchTestCases = async () => {
+    try {
+      const res = await fetch('http://localhost:5000/api/testcases');
+      const data = await res.json();
+      setDashboardTests(data.map(tc => ({ ...tc, checked: false })));
+    } catch (err) {
+      console.error("Failed to fetch test cases:", err);
+    }
+  };
+
+  // Check if Extent Report exists
+  const checkReportStatus = async () => {
+    try {
+      const res = await fetch('http://localhost:5000/api/report/status');
+      const data = await res.json();
+      setReportStatus(data);
+    } catch (err) {
+      console.error("Failed to check report status:", err);
+    }
+  };
+
+  // Load dashboard data on mount and tab changes
+  useEffect(() => {
+    fetchTestCases();
+    checkReportStatus();
+  }, [activeTab]);
+
+  // Set up SSE logs listener
+  useEffect(() => {
+    const eventSource = new EventSource('http://localhost:5000/api/run/logs/stream');
+    
+    eventSource.onmessage = (event) => {
+      const payload = JSON.parse(event.data);
+      if (payload.type === 'init') {
+        setRunningState(payload.data.state);
+        setLogs(payload.data.logs);
+      } else if (payload.type === 'log') {
+        setLogs(prev => prev + payload.data);
+      } else if (payload.type === 'state') {
+        setRunningState(payload.data);
+        if (!payload.data.isRunning) {
+          checkReportStatus();
+        }
+      }
+    };
+
+    return () => {
+      eventSource.close();
+    };
+  }, []);
+
+  // Autoscroll terminal
+  useEffect(() => {
+    if (consoleEndRef.current) {
+      consoleEndRef.current.scrollTop = consoleEndRef.current.scrollHeight;
+    }
+  }, [logs]);
+
+  const handleToggleTest = (id) => {
+    setDashboardTests(prev => prev.map(tc => tc.id === id ? { ...tc, checked: !tc.checked } : tc));
+  };
+
+  const handleSelectAll = (checked) => {
+    setDashboardTests(prev => prev.map(tc => ({ ...tc, checked })));
+  };
+
+  const handleSelectBySuite = (suite) => {
+    setDashboardTests(prev => prev.map(tc => {
+      const matches = tc.tags.includes(suite.toLowerCase());
+      return { ...tc, checked: matches };
+    }));
+  };
+
+  const handleRunSelection = async () => {
+    const selectedNames = dashboardTests.filter(tc => tc.checked).map(tc => tc.name);
+    if (selectedNames.length === 0) {
+      alert("Please select at least one test case to execute.");
+      return;
+    }
+
+    setLogs("");
+    try {
+      const res = await fetch('http://localhost:5000/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ testIds: selectedNames })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+    } catch (err) {
+      alert("Execution failed: " + err.message);
+    }
+  };
+
+  const handleRunSuite = async (suite) => {
+    setLogs("");
+    try {
+      const res = await fetch('http://localhost:5000/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tags: [suite.toLowerCase()] })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      handleSelectBySuite(suite);
+    } catch (err) {
+      alert("Suite run failed: " + err.message);
+    }
+  };
+
+  const handleAbortExecution = async () => {
+    try {
+      const res = await fetch('http://localhost:5000/api/abort', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+    } catch (err) {
+      alert("Abort failed: " + err.message);
+    }
+  };
 
   const toggleTheme = () => {
     const newTheme = theme === 'dark' ? 'light' : 'dark';
@@ -211,14 +341,14 @@ function App() {
 
   const handleGenerate = async () => {
     if (!editableContent.trim()) return setError('Jira content is empty');
-    
+
     setLoading(true);
     setError('');
     setTestCases('');
 
-    const apiKey = config.provider === 'openai' ? config.openaiKey : 
-                   config.provider === 'gemini' ? config.geminiKey : 
-                   config.provider === 'groq' ? config.groqKey : '';
+    const apiKey = config.provider === 'openai' ? config.openaiKey :
+      config.provider === 'gemini' ? config.geminiKey :
+        config.provider === 'groq' ? config.groqKey : '';
 
     if (config.provider !== 'ollama' && !apiKey) {
       setError(`API Key is required for ${config.provider}`);
@@ -257,9 +387,23 @@ function App() {
         <header className="app-header">
           <div className="header-left">
             <div className="bot-icon">🤖</div>
-            <div className="title-group">
-              <h1>QA Bot</h1>
+            <div className="title-group flex-row">
+              <h1>AI Powered QA Engineering Platform</h1>
               <span className="badge">TC GENERATOR</span>
+            </div>
+            <div className="tab-navigation">
+              <button 
+                className={`tab-btn ${activeTab === 'copilot' ? 'active' : ''}`}
+                onClick={() => setActiveTab('copilot')}
+              >
+                🤖 AI QA Copilot
+              </button>
+              <button 
+                className={`tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
+                onClick={() => { setActiveTab('dashboard'); checkReportStatus(); }}
+              >
+                📊 Automation Dashboard
+              </button>
             </div>
           </div>
           <div className="header-actions">
@@ -274,7 +418,9 @@ function App() {
 
         {error && <div className="error-banner">{error}</div>}
 
-        <main className="app-main">
+        {activeTab === 'copilot' ? (
+          <>
+            <main className="app-main">
           {/* Left Column: Source Data */}
           <section className="input-section">
             <div className="section-header">
@@ -291,9 +437,9 @@ function App() {
             <div className="jira-fetch-bar">
               <div className="search-input-wrapper">
                 <span className="search-icon">🔍</span>
-                <input 
-                  type="text" 
-                  placeholder="Jira Ticket ID (e.g. PROJ-123)" 
+                <input
+                  type="text"
+                  placeholder="Jira Ticket ID (e.g. PROJ-123)"
                   value={jiraId}
                   onChange={e => setJiraId(e.target.value)}
                 />
@@ -311,8 +457,8 @@ function App() {
               <h4>TEST TYPES</h4>
               <div className="type-chips">
                 {['Positive', 'Negative', 'Edge Cases', 'Functional', 'Performance'].map(type => (
-                  <button 
-                    key={type} 
+                  <button
+                    key={type}
                     className={`type-chip ${selectedTypes.includes(type) ? 'active' : ''}`}
                     onClick={() => toggleType(type)}
                   >
@@ -327,7 +473,7 @@ function App() {
                 <div className="success-inline">
                   <span className="check">✓</span> {jiraId ? 'Jira details fetched' : 'Document processed'} successfully <span className="time">Just now</span>
                 </div>
-                
+
                 <div className="details-grid">
                   <div className="detail-row">
                     <span className="label">Source</span>
@@ -341,7 +487,7 @@ function App() {
 
                 <div className="content-editor-section">
                   <label>Requirement Content (Editable)</label>
-                  <textarea 
+                  <textarea
                     value={editableContent}
                     onChange={e => setEditableContent(e.target.value)}
                     placeholder="Content for generation..."
@@ -355,15 +501,15 @@ function App() {
                 <label>Provider</label>
                 <div className="select-wrapper">
                   <span className="p-icon">🤖</span>
-                  <select 
-                    value={config.provider} 
+                  <select
+                    value={config.provider}
                     onChange={e => {
                       const p = e.target.value;
                       let m = 'phi3:latest';
                       if (p === 'openai') m = 'gpt-4o';
                       if (p === 'gemini') m = 'gemini-1.5-flash';
                       if (p === 'groq') m = 'llama-3.3-70b-versatile';
-                      saveConfig({...config, provider: p, model: m});
+                      saveConfig({ ...config, provider: p, model: m });
                     }}
                   >
                     <option value="openai">OpenAI</option>
@@ -424,27 +570,27 @@ function App() {
           <div className="defect-form-grid">
             <div className="form-group full-width">
               <label>Summary</label>
-              <input type="text" value={defectData.summary} onChange={e => setDefectData({...defectData, summary: e.target.value})} placeholder="Bug title..." />
+              <input type="text" value={defectData.summary} onChange={e => setDefectData({ ...defectData, summary: e.target.value })} placeholder="Bug title..." />
             </div>
             <div className="form-group">
               <label>Description</label>
-              <textarea value={defectData.description} onChange={e => setDefectData({...defectData, description: e.target.value})} placeholder="Brief background..." />
+              <textarea value={defectData.description} onChange={e => setDefectData({ ...defectData, description: e.target.value })} placeholder="Brief background..." />
             </div>
             <div className="form-group">
               <label>Steps to Reproduce</label>
-              <textarea value={defectData.steps} onChange={e => setDefectData({...defectData, steps: e.target.value})} placeholder="1. Open app..." />
+              <textarea value={defectData.steps} onChange={e => setDefectData({ ...defectData, steps: e.target.value })} placeholder="1. Open app..." />
             </div>
             <div className="form-group">
               <label>Expected Result</label>
-              <textarea value={defectData.expectedResult} onChange={e => setDefectData({...defectData, expectedResult: e.target.value})} placeholder="What should happen..." />
+              <textarea value={defectData.expectedResult} onChange={e => setDefectData({ ...defectData, expectedResult: e.target.value })} placeholder="What should happen..." />
             </div>
             <div className="form-group">
               <label>Actual Result</label>
-              <textarea value={defectData.actualResult} onChange={e => setDefectData({...defectData, actualResult: e.target.value})} placeholder="What actually happened..." />
+              <textarea value={defectData.actualResult} onChange={e => setDefectData({ ...defectData, actualResult: e.target.value })} placeholder="What actually happened..." />
             </div>
             <div className="form-group">
               <label>Severity</label>
-              <select value={defectData.severity} onChange={e => setDefectData({...defectData, severity: e.target.value})}>
+              <select value={defectData.severity} onChange={e => setDefectData({ ...defectData, severity: e.target.value })}>
                 <option>Low</option>
                 <option>Medium</option>
                 <option>High</option>
@@ -452,7 +598,7 @@ function App() {
             </div>
             <div className="form-group">
               <label>Priority</label>
-              <select value={defectData.priority} onChange={e => setDefectData({...defectData, priority: e.target.value})}>
+              <select value={defectData.priority} onChange={e => setDefectData({ ...defectData, priority: e.target.value })}>
                 <option>Low</option>
                 <option>Medium</option>
                 <option>High</option>
@@ -464,6 +610,203 @@ function App() {
             {loading ? 'Creating...' : 'Create Defect in Jira'}
           </button>
         </section>
+      </>
+    ) : (
+      <div className="dashboard-root">
+        {/* Metrics Grid */}
+        <div className="metrics-grid">
+          <div className="metric-card card-glass">
+            <span className="metric-icon">📋</span>
+            <div className="metric-info">
+              <h3>Total Scenarios</h3>
+              <p className="metric-value">{dashboardTests.length}</p>
+            </div>
+          </div>
+          
+          <div className="metric-card card-glass">
+            <span className="metric-icon">☑️</span>
+            <div className="metric-info">
+              <h3>Selected Tests</h3>
+              <p className="metric-value">
+                {dashboardTests.filter(t => t.checked).length} / {dashboardTests.length}
+              </p>
+            </div>
+          </div>
+
+          <div className="metric-card card-glass">
+            <span className="metric-icon">🚀</span>
+            <div className="metric-info">
+              <h3>Job Status</h3>
+              <span className={`status-badge ${runningState.isRunning ? 'status-running' : runningState.exitCode === 0 ? 'status-success' : runningState.exitCode !== null ? 'status-failed' : 'status-idle'}`}>
+                {runningState.isRunning ? 'RUNNING' : runningState.exitCode === 0 ? 'SUCCESS' : runningState.exitCode !== null ? 'FAILED' : 'IDLE'}
+              </span>
+              {runningState.exitCode !== null && !runningState.isRunning && (
+                <span className="exit-code-label"> (Exit: {runningState.exitCode})</span>
+              )}
+            </div>
+          </div>
+
+          <div className="metric-card card-glass">
+            <span className="metric-icon">📊</span>
+            <div className="metric-info">
+              <h3>Extent Report</h3>
+              {reportStatus.exists ? (
+                <div className="report-actions-row">
+                  <a href={reportStatus.url} target="_blank" rel="noopener noreferrer" className="view-report-link">
+                    Open Report ↗
+                  </a>
+                </div>
+              ) : (
+                <p className="metric-value-muted">No report generated</p>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Main Dashboard Layout */}
+        <div className="dashboard-main-grid">
+          {/* Left side: Test Case Selection checklist */}
+          <div className="test-list-panel card-glass">
+            <div className="panel-header">
+              <div className="panel-header-title">
+                <h3>Available Test Cases</h3>
+                <p>Filter by tags or select specific scenarios to run.</p>
+              </div>
+              
+              <div className="suite-selector-chips">
+                <button className="suite-chip smoke" onClick={() => handleSelectBySuite('Smoke')}>
+                  @smoke
+                </button>
+                <button className="suite-chip sanity" onClick={() => handleSelectBySuite('Sanity')}>
+                  @sanity
+                </button>
+                <button className="suite-chip regression" onClick={() => handleSelectBySuite('Regression')}>
+                  @regression
+                </button>
+                <button className="suite-chip clear" onClick={() => handleSelectAll(false)}>
+                  Clear Selection
+                </button>
+              </div>
+            </div>
+
+            <div className="test-search-bar">
+              <span className="search-icon">🔍</span>
+              <input 
+                type="text" 
+                placeholder="Search test case name or tags..." 
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+
+            <div className="test-table-wrapper">
+              <table className="test-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '40px', textAlign: 'center' }}>
+                      <input 
+                        type="checkbox" 
+                        checked={dashboardTests.length > 0 && dashboardTests.every(t => t.checked)}
+                        onChange={(e) => handleSelectAll(e.target.checked)}
+                      />
+                    </th>
+                    <th>Test Scenario / Case Name</th>
+                    <th>Feature File</th>
+                    <th>Tags</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dashboardTests
+                    .filter(tc => 
+                      tc.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+                      tc.tags.some(tag => tag.toLowerCase().includes(searchQuery.toLowerCase()))
+                    )
+                    .map(tc => (
+                      <tr key={tc.id} className={tc.checked ? 'row-selected' : ''}>
+                        <td style={{ textAlign: 'center' }}>
+                          <input 
+                            type="checkbox" 
+                            checked={tc.checked}
+                            onChange={() => handleToggleTest(tc.id)}
+                          />
+                        </td>
+                        <td className="tc-name-cell">{tc.name}</td>
+                        <td className="tc-feature-cell">{tc.feature}</td>
+                        <td>
+                          <div className="tc-tag-chips">
+                            {tc.tags.map(tag => (
+                              <span key={tag} className={`tc-tag-chip ${tag}`}>
+                                @{tag}
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                  ))}
+                  {dashboardTests.length === 0 && (
+                    <tr>
+                      <td colSpan="4" className="empty-table-row">
+                        No test cases found. Ensure feature files exist in features directory.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Right side: Console output & execution controls */}
+          <div className="console-panel card-glass">
+            <div className="panel-header console-header-row">
+              <div className="console-title-group">
+                <h3>Execution Logs</h3>
+                {runningState.isRunning && (
+                  <span className="pulse-indicator">
+                    <span className="pulse-dot"></span>
+                    Executing...
+                  </span>
+                )}
+              </div>
+              
+              <div className="execution-controls">
+                {runningState.isRunning ? (
+                  <button className="abort-btn" onClick={handleAbortExecution}>
+                    ⏹ Abort Run
+                  </button>
+                ) : (
+                  <button 
+                    className="run-selected-btn"
+                    onClick={handleRunSelection}
+                    disabled={dashboardTests.filter(t => t.checked).length === 0}
+                  >
+                    ▶ Run Selection
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {runningState.activeCommand && (
+              <div className="command-display-row">
+                <span className="cmd-label">CMD:</span>
+                <code>{runningState.activeCommand}</code>
+              </div>
+            )}
+
+            <div className="console-log-viewer" ref={consoleEndRef}>
+              {logs ? (
+                <pre>{logs}</pre>
+              ) : (
+                <div className="console-empty-state">
+                  <div className="console-icon">💻</div>
+                  <h4>Terminal Idle</h4>
+                  <p>Select test scenarios and click "Run Selection" or run by tag to start testing.</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
 
         {showSettings && (
           <div className="settings-overlay" onClick={() => setShowSettings(false)}>
@@ -472,21 +815,21 @@ function App() {
                 <h3>Settings</h3>
                 <button className="close-btn" onClick={() => setShowSettings(false)}>×</button>
               </div>
-              
+
               <div className="settings-group">
                 <h4>Jira Settings</h4>
-                <input type="text" placeholder="Domain (e.g. your-company)" value={config.jiraDomain} onChange={e => saveConfig({...config, jiraDomain: e.target.value})} />
-                <input type="text" placeholder="Project Key (e.g. PROJ)" value={config.jiraProject} onChange={e => saveConfig({...config, jiraProject: e.target.value})} />
-                <input type="text" placeholder="Email" value={config.jiraEmail} onChange={e => saveConfig({...config, jiraEmail: e.target.value})} />
-                <input type="password" placeholder="API Token" value={config.jiraToken} onChange={e => saveConfig({...config, jiraToken: e.target.value})} />
+                <input type="text" placeholder="Domain (e.g. your-company)" value={config.jiraDomain} onChange={e => saveConfig({ ...config, jiraDomain: e.target.value })} />
+                <input type="text" placeholder="Project Key (e.g. PROJ)" value={config.jiraProject} onChange={e => saveConfig({ ...config, jiraProject: e.target.value })} />
+                <input type="text" placeholder="Email" value={config.jiraEmail} onChange={e => saveConfig({ ...config, jiraEmail: e.target.value })} />
+                <input type="password" placeholder="API Token" value={config.jiraToken} onChange={e => saveConfig({ ...config, jiraToken: e.target.value })} />
               </div>
 
               <div className="settings-group">
                 <h4>AI Settings</h4>
-                <label>OpenAI Key: <input type="password" value={config.openaiKey} onChange={e => saveConfig({...config, openaiKey: e.target.value})} /></label>
-                <label>Gemini Key: <input type="password" value={config.geminiKey} onChange={e => saveConfig({...config, geminiKey: e.target.value})} /></label>
-                <label>Groq Key: <input type="password" value={config.groqKey} onChange={e => saveConfig({...config, groqKey: e.target.value})} /></label>
-                <label>Ollama Model: <input type="text" value={config.model} onChange={e => saveConfig({...config, model: e.target.value})} placeholder="phi3 / llama3" /></label>
+                <label>OpenAI Key: <input type="password" value={config.openaiKey} onChange={e => saveConfig({ ...config, openaiKey: e.target.value })} /></label>
+                <label>Gemini Key: <input type="password" value={config.geminiKey} onChange={e => saveConfig({ ...config, geminiKey: e.target.value })} /></label>
+                <label>Groq Key: <input type="password" value={config.groqKey} onChange={e => saveConfig({ ...config, groqKey: e.target.value })} /></label>
+                <label>Ollama Model: <input type="text" value={config.model} onChange={e => saveConfig({ ...config, model: e.target.value })} placeholder="phi3 / llama3" /></label>
               </div>
 
               <button className="save-btn" onClick={() => setShowSettings(false)}>Save Settings</button>
